@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex 工作站看板</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.55 "Segoe UI", "Microsoft YaHei", sans-serif; background: #10181d; color: #edf4f4 }
+  body { margin: 0; padding: clamp(20px, 5vw, 66px); }
+  main { max-width: 1080px; margin: auto }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 28px }
+  h1 { font-size: clamp(25px, 5vw, 47px); letter-spacing: -.04em; margin: 0 }
+  h2 { font-size: 19px; margin: 0 0 14px }
+  .panel { border: 1px solid #32444e; border-radius: 18px; padding: clamp(18px, 3vw, 28px); margin-bottom: 20px; background: #17242b }
+  .signal-panel { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; background: linear-gradient(105deg, #1c2c34, #142027); }
+  .signal-panel h2 { font-size: clamp(20px, 3.5vw, 32px); margin: 0; }
+  .traffic { display: flex; gap: 9px; padding: 12px; background: #0b1318; border: 1px solid #3b4b53; border-radius: 38px; }
+  .lamp { --lamp: #798c94; background: color-mix(in srgb, var(--lamp) 24%, #142027); border: 1px solid color-mix(in srgb, var(--lamp) 40%, #142027); flex-shrink: 0; display: inline-block; border-radius: 50%; box-sizing: border-box; width: 30px; height: 30px; }
+  .lamp.red { --lamp: #ff6b70; }
+  .lamp.yellow { --lamp: #ffd36b; }
+  .lamp.green { --lamp: #8cf0b1; }
+  .lamp.on { background: var(--lamp); border-color: var(--lamp); box-shadow: 0 0 15px color-mix(in srgb, var(--lamp) 55%, transparent); }
+  .lamp.blink { animation: signal-pulse 1.25s ease-in-out infinite; }
+  .task-state { display: inline-flex; gap: 8px; align-items: center; }
+  .task-state .lamp { width: 11px; height: 11px; }
+  .task-title { min-width: 0; overflow-wrap: anywhere; }
+  @keyframes signal-pulse { 50% { opacity: .33 } }
+  @media (prefers-reduced-motion: reduce) { .lamp.blink { animation: none; } }
+  .muted, time { color: #b4c8cb; font-size: .9rem }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px }
+  .metric { background: #111e25; border-radius: 12px; padding: 14px 16px; }
+  .value { font-size: clamp(24px, 4vw, 36px); font-weight: 650; color: #a7eacc; font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
+  meter { width: 100%; accent-color: #a7eacc }
+  ul { list-style: none; padding: 0; margin: 0 }
+  li { display: grid; grid-template-columns: minmax(0, 2.2fr) 1.2fr 1fr 1.15fr; gap: 8px; border-top: 1px solid #32444e; padding: 12px 0; align-items: center }
+  li strong { color: #a7eacc }
+  li:first-child { border-top: 0 }
+  footer { margin-top: 12px }
+  @media (max-width: 560px) { li { grid-template-columns: 1fr 1fr } }
+</style>
+<main>
+  <header><h1>Codex 工作站看板</h1><span class="muted" id="connection" role="status">正在连接</span></header>
+  <section class="panel signal-panel" aria-label="任务总状态">
+    <div class="traffic" aria-hidden="true">
+      <span class="lamp red" id="red"></span><span class="lamp yellow" id="yellow"></span><span class="lamp green" id="green"></span>
+    </div>
+    <div>
+      <h2 id="signal" aria-live="polite">正在获取任务状态</h2>
+      <div class="muted" id="signal-detail"></div>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>额度快照</h2>
+    <div class="grid" id="usage"></div>
+    <footer class="muted" id="sample"></footer>
+  </section>
+  <section class="panel">
+    <h2>最近任务</h2>
+    <p class="muted" id="empty" hidden>暂无可读取的任务事件。</p>
+    <ul id="tasks"></ul>
+    <footer class="muted">事件计数随任务推进更新。连续 15 分钟无更新时显示“暂时无新事件”。</footer>
+  </section>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const format = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+  });
+  const date = seconds => Number.isFinite(seconds) ? format.format(seconds * 1000) : '未提供';
+  function node(tag, label, className) {
+    const element = document.createElement(tag);
+    if (label) element.textContent = label;
+    if (className) element.className = className;
+    return element;
+  }
+  function metric(label, value) {
+    const card = node('div', '', 'metric');
+    card.append(node('div', label), node('div', value, 'value'));
+    return card;
+  }
+  function color(status) {
+    if (['等待批准', '等待回复', '已中断', '执行失败'].includes(status)) return 'red';
+    if (status === '执行中' || status === '暂时无新事件') return 'yellow';
+    if (status === '已完成') return 'green';
+    return '';
+  }
+  function taskTitle(task) {
+    return task.title || '未命名任务';
+  }
+  function paintSignal(active, label, detail, blink = false) {
+    for (const hue of ['red', 'yellow', 'green']) {
+      byId(hue).classList.toggle('on', active === hue);
+      byId(hue).classList.toggle('blink', active === hue && blink);
+    }
+    if (byId('signal').textContent !== label) byId('signal').textContent = label;
+    byId('signal-detail').textContent = detail;
+  }
+  function renderSignal(tasks) {
+    const pending = tasks.filter(task => ['等待批准', '等待回复'].includes(task.status));
+    const running = tasks.filter(task => task.status === '执行中');
+    const latest = tasks.reduce((last, task) => !last || task.updated > last.updated ? task : last, null);
+    if (pending.length) {
+      paintSignal('red', '有任务需要处理', pending.length + ' 个任务在等待批准或回复');
+    } else if (latest && color(latest.status) === 'red') {
+      paintSignal('red', latest.status, '最近更新的任务 · ' + taskTitle(latest));
+    } else if (running.length) {
+      paintSignal('yellow', '任务执行中', running.length + ' 个任务正在执行', true);
+    } else if (latest) {
+      paintSignal(color(latest.status), latest.status, '最近更新的任务 · ' + taskTitle(latest));
+    } else {
+      paintSignal('', '暂无任务事件', '');
+    }
+  }
+  function render(data) {
+    byId('connection').textContent = '在线 · ' + date(data.observed);
+    renderSignal(data.tasks);
+    const windows = data.usage?.windows ?? [];
+    const summary = [[300, '5 小时剩余'], [10080, '每周剩余']].map(([minutes, label]) => {
+      const window = windows.find(entry => entry.minutes === minutes);
+      const card = metric(label, window ? window.remaining + '%' : '暂无数据');
+      if (!window) return card;
+      const bar = node('meter');
+      bar.min = 0;
+      bar.max = 100;
+      bar.value = window.remaining;
+      bar.setAttribute('aria-label', label);
+      card.append(bar, node('div', '重置 ' + date(window.reset), 'muted'));
+      return card;
+    });
+    byId('usage').replaceChildren(...summary);
+    if (data.usage) {
+      const age = Math.max(0, data.observed - data.usage.sampled);
+      byId('sample').textContent = '本地记录于 ' + date(data.usage.sampled)
+        + '（北京时间）' + (age > 600 ? ' · 已超过 10 分钟，等候新快照' : '');
+    } else {
+      byId('sample').textContent = '暂未读到本地额度快照。';
+    }
+    byId('empty').hidden = data.tasks.length > 0;
+    byId('tasks').replaceChildren(...data.tasks.map(task => {
+      const row = node('li');
+      const state = node('strong', '', 'task-state');
+      const lamp = node('span', '', 'lamp on ' + color(task.status) + (task.status === '执行中' ? ' blink' : ''));
+      lamp.setAttribute('aria-hidden', 'true');
+      state.append(lamp, node('span', task.status));
+      row.append(node('span', taskTitle(task), 'task-title'), state,
+        node('span', task.steps + ' 项已记录', 'muted'),
+        node('time', date(task.updated)));
+      return row;
+    }));
+  }
+  async function refresh() {
+    try {
+      const response = await fetch('/api/status', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw Error(response.status);
+      render(await response.json());
+    } catch {
+      byId('connection').textContent = '连接中断 · 等待重试';
+      paintSignal('', '看板连接中断', '正在等待重新连接');
+    } finally {
+      setTimeout(refresh, 5000);
+    }
+  }
+  refresh();
+</script>
+</html>
